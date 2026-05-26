@@ -11,7 +11,9 @@
 param(
     [string]$ZipPassword = '',
     [int]$LogDays = 7,
-    [switch]$Fast
+    [switch]$Fast,
+    [switch]$Stealth,
+    [switch]$AutoMemoryDump
 )
 
 # ---- 全局配置 ----
@@ -21,6 +23,8 @@ $script:__SummaryItems = @()
 $script:__PSMajor = $PSVersionTable.PSVersion.Major
 $script:__LogDays = $LogDays
 $script:__FastMode = $Fast.IsPresent
+$script:__StealthMode = $Stealth.IsPresent
+$script:__AutoMemoryDump = $AutoMemoryDump.IsPresent
 $script:__ProgressLog = $null
 $script:__SkipModules = @()
 $script:__CriticalFailures = @{}
@@ -101,14 +105,18 @@ function __StepEnd {
 }
 
 function __RandomSleep {
-    <# 节流延迟；-Fast 模式下完全跳过所有延迟 #>
+    <# 节流延迟；默认不延迟，-Stealth 模式下添加随机延迟降低 EDR 告警，-Fast 模式无条件跳过 #>
     param(
         [int]$MinMs = 200,
         [int]$MaxMs = 800
     )
+    # -Fast 优先级最高：无条件跳过所有延迟
     if ($script:__FastMode) { return }
+    # 默认模式（无 -Stealth）：不添加延迟，直接返回
+    if (-not $script:__StealthMode) { return }
+    # -Stealth 模式：添加随机延迟降低行为特征
     if ($script:__DiagInfo["DetectedAV"] -and $script:__DiagInfo["DetectedAV"].Count -eq 0) {
-        # 无杀软环境自动缩短延迟（仅当未指定 -Fast 时生效）
+        # 无杀软环境自动缩短延迟
         $delay = $script:__Rng.Next(10, 50)
         Start-Sleep -Milliseconds $delay
         return
@@ -582,6 +590,15 @@ function Invoke-PreCheckDiagnostics {
     }
     if ($sysmonPresent) { __WriteHost "Sysmon 已加载" -Color "Green" -Level 2 }
 
+    # 6) 内存取证工具检测
+    __WriteHost "检测内存取证工具..." -Color "DarkCyan" -Level 2
+    $memToolCount = __DetectMemoryTools
+    if ($memToolCount -gt 0) {
+        __WriteHost "  检测到 $memToolCount 个内存转储工具" -Color "Green" -Level 2
+    } else {
+        __WriteHost "  未检测到内存转储工具（可选）" -Color "DarkGray" -Level 2
+    }
+
     __WriteProgress "=== 诊断前置模块完成 ==="
     __RandomSleep
 }
@@ -895,6 +912,138 @@ function Invoke-UserPrivilegeCollection {
 }
 
 # ============================================================
+# WMI 双通道校验函数
+# ============================================================
+
+function __CrossValidateProcesses {
+    <#
+    .SYNOPSIS
+        进程信息双通道交叉验证：WMI vs tasklist vs Get-Process
+    .DESCRIPTION
+        比较三个来源的进程列表，标记差异，检测可能的 WMI Hook 或进程隐藏
+        差异记录到 Diagnostics\WMI_CrossValidation.txt
+    #>
+
+    $cvFile = "Diagnostics\WMI_CrossValidation.txt"
+    $cvSb = New-Object System.Text.StringBuilder
+    $null = $cvSb.AppendLine("=== WMI 双通道交叉验证 ===")
+    $null = $cvSb.AppendLine("采集时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+    $null = $cvSb.AppendLine("")
+
+    # 通道1: WMI
+    $wmiPids = @{}
+    $wmiNames = @{}
+    __SafeExec -Label "通道1: WMI进程" -Action {
+        $wmiProcs = Get-WmiObject Win32_Process -ErrorAction SilentlyContinue
+        if ($wmiProcs) {
+            foreach ($p in $wmiProcs) {
+                $wmiPids[$p.ProcessId] = $p.Name
+                $wmiNames[$p.Name] = $true
+            }
+        }
+    }
+
+    # 通道2: tasklist
+    $tlPids = @{}
+    $tlNames = @{}
+    __SafeExec -Label "通道2: tasklist" -Action {
+        $tlOut = __RunCmd "tasklist.exe" "/fo csv /nh" 15000
+        if ($tlOut -and $tlOut -notmatch "^\[ERROR\]") {
+            $tlLines = $tlOut -split "`n"
+            foreach ($tl in $tlLines) {
+                if ($tl -match '^"([^"]+)"[^"]*"(\d+)"') {
+                    $procName = $Matches[1]
+                    $procPid = [int]$Matches[2]
+                    $tlPids[$procPid] = $procName
+                    $tlNames[$procName] = $true
+                }
+            }
+        }
+    }
+
+    # 通道3: Get-Process (PS 3.0+)
+    $gpPids = @{}
+    $gpNames = @{}
+    if ($script:__PSMajor -ge 3) {
+        __SafeExec -Label "通道3: Get-Process" -Action {
+            $gpProcs = Get-Process -ErrorAction SilentlyContinue
+            if ($gpProcs) {
+                foreach ($p in $gpProcs) {
+                    $gpPids[$p.Id] = $p.ProcessName
+                    $gpNames[$p.ProcessName] = $true
+                }
+            }
+        }
+    }
+
+    # 交叉比较
+    $null = $cvSb.AppendLine("--- PID 级差异 ---")
+    $pidDiffs = @()
+
+    # WMI 有但 tasklist 没有（可能被 Hook）
+    foreach ($pid in $wmiPids.Keys) {
+        if (-not $tlPids.ContainsKey($pid)) {
+            $pidDiffs += "[!] PID $pid ($($wmiPids[$pid])) 在 WMI 中存在但 tasklist 中缺失（可能 WMI Hook 或进程已退出）"
+        }
+    }
+
+    # tasklist 有但 WMI 没有（可能隐藏进程）
+    foreach ($pid in $tlPids.Keys) {
+        if (-not $wmiPids.ContainsKey($pid)) {
+            $pidDiffs += "[!] PID $pid ($($tlPids[$pid])) 在 tasklist 中存在但 WMI 中缺失（可能进程隐藏）"
+        }
+    }
+
+    # Get-Process 差异（PS 3.0+）
+    if ($gpPids.Count -gt 0) {
+        foreach ($pid in $gpPids.Keys) {
+            if (-not $wmiPids.ContainsKey($pid) -and -not $tlPids.ContainsKey($pid)) {
+                $pidDiffs += "[!] PID $pid ($($gpPids[$pid])) 仅在 Get-Process 中存在（可能进程隐藏）"
+            }
+        }
+        foreach ($pid in $wmiPids.Keys) {
+            if (-not $gpPids.ContainsKey($pid) -and $tlPids.ContainsKey($pid)) {
+                $pidDiffs += "[!] PID $pid ($($wmiPids[$pid])) 在 WMI/tasklist 中存在但 Get-Process 中缺失"
+            }
+        }
+    }
+
+    if ($pidDiffs.Count -gt 0) {
+        foreach ($diff in $pidDiffs) { $null = $cvSb.AppendLine($diff) }
+    } else {
+        $null = $cvSb.AppendLine("[OK] 三个通道的 PID 列表一致")
+    }
+
+    # 进程数量统计
+    $null = $cvSb.AppendLine("")
+    $null = $cvSb.AppendLine("--- 进程数量统计 ---")
+    $null = $cvSb.AppendLine("WMI: $($wmiPids.Count) 个进程")
+    $null = $cvSb.AppendLine("tasklist: $($tlPids.Count) 个进程")
+    if ($gpPids.Count -gt 0) {
+        $null = $cvSb.AppendLine("Get-Process: $($gpPids.Count) 个进程")
+    } else {
+        $null = $cvSb.AppendLine("Get-Process: 不可用（PS 版本 < 3.0）")
+    }
+
+    # 差异摘要
+    $null = $cvSb.AppendLine("")
+    $null = $cvSb.AppendLine("--- 差异摘要 ---")
+    if ($pidDiffs.Count -gt 0) {
+        $null = $cvSb.AppendLine("[警告] 发现 $($pidDiffs.Count) 个差异项，可能存在 WMI Hook 或进程隐藏")
+        $null = $cvSb.AppendLine("[建议] 使用 Sysmon 或第三方工具进一步验证")
+    } else {
+        $null = $cvSb.AppendLine("[正常] 所有通道数据一致，未发现明显异常")
+    }
+
+    __OutFile -Content $cvSb.ToString() -RelativePath $cvFile
+    __AppendSummary -Name "WMI交叉验证" -FilePath $cvFile -RecordCount "$($pidDiffs.Count) 个差异"
+
+    if ($pidDiffs.Count -gt 0) {
+        __WriteHost "  [警告] WMI 交叉验证发现 $($pidDiffs.Count) 个差异" -Color "Yellow" -Level 2
+    }
+}
+
+# ============================================================
 # 模块三：进程、服务与网络
 # ============================================================
 
@@ -1040,6 +1189,12 @@ function Invoke-LiveResponseCollection {
 
     __OutFile -Content $lbSb.ToString() -RelativePath $lolbinFile
     __AppendSummary -Name "LOLBin检测" -FilePath $lolbinFile -RecordCount $script:__LOLBinCount
+
+    __RandomSleep
+
+    # 1.2) WMI 双通道交叉验证（进程级）
+    __WriteHost "执行 WMI 交叉验证..." -Color "DarkCyan" -Level 2
+    __CrossValidateProcesses
 
     __RandomSleep
 
@@ -3772,17 +3927,337 @@ function Invoke-FileSystemAndRegistryCollection {
 }
 
 # ============================================================
+# VSS 快照与 Raw Copy 函数
+# ============================================================
+
+$script:__VssShadowId = $null
+$script:__VssShadowPath = $null
+
+function __CreateVssSnapshot {
+    <#
+    .SYNOPSIS
+        创建 VSS 快照（Volume Shadow Copy Service）
+    .DESCRIPTION
+        使用 vssadmin create shadow 创建 C 盘的 VSS 快照
+        返回快照路径（如 \\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1）
+    #>
+    param(
+        [string]$DriveLetter = "C:"
+    )
+
+    __WriteProgress "正在创建 VSS 快照: $DriveLetter"
+    __WriteHost "创建 VSS 快照..." -Color "DarkCyan" -Level 2
+
+    # 检查是否已有快照
+    $existingShadows = __RunCmd "vssadmin.exe" "list shadows" 30000
+    if ($existingShadows -match "HarddiskVolumeShadowCopy(\d+)") {
+        # 使用现有快照
+        $shadowNum = $Matches[1]
+        $script:__VssShadowPath = "\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy$shadowNum"
+        __WriteProgress "使用现有 VSS 快照: $($script:__VssShadowPath)"
+        __WriteHost "  使用现有 VSS 快照: $($script:__VssShadowPath)" -Color "Green" -Level 2
+        return $true
+    }
+
+    # 创建新快照
+    $createResult = __RunCmd "vssadmin.exe" "create shadow /for=$DriveLetter" 120000
+    if ($createResult -match "成功创建" -or $createResult -match "Successfully created" -or $createResult -match "Shadow Copy ID") {
+        # 获取新创建的快照路径
+        $listResult = __RunCmd "vssadmin.exe" "list shadows" 30000
+        if ($listResult -match "HarddiskVolumeShadowCopy(\d+)") {
+            $shadowNum = $Matches[1]
+            $script:__VssShadowPath = "\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy$shadowNum"
+            __WriteProgress "VSS 快照创建成功: $($script:__VssShadowPath)"
+            __WriteHost "  VSS 快照创建成功: $($script:__VssShadowPath)" -Color "Green" -Level 2
+            return $true
+        }
+    }
+
+    __WriteProgress "[WARN] VSS 快照创建失败: $createResult"
+    __WriteHost "  VSS 快照创建失败（需要管理员权限）" -Color "Yellow" -Level 2
+    return $false
+}
+
+function __ReadFromVss {
+    <#
+    .SYNOPSIS
+        从 VSS 快照读取文件（绕过文件锁和可能的 Hook）
+    .DESCRIPTION
+        优先从 VSS 快照读取，失败时降级到直接读取
+    #>
+    param(
+        [string]$OriginalPath,
+        [string]$Description = ""
+    )
+
+    # 如果有 VSS 快照，优先从快照读取
+    if ($script:__VssShadowPath) {
+        $vssPath = $OriginalPath -replace "^([A-Za-z]):", "$($script:__VssShadowPath)\`$1"
+        if (Test-Path $vssPath) {
+            __WriteProgress "从 VSS 读取: $Description ($vssPath)"
+            return $vssPath
+        }
+    }
+
+    # 降级到直接读取
+    if (Test-Path $OriginalPath) {
+        __WriteProgress "降级直接读取: $Description ($OriginalPath)"
+        return $OriginalPath
+    }
+
+    __WriteProgress "[WARN] 文件不存在: $Description ($OriginalPath)"
+    return $null
+}
+
+function __RawCopyFile {
+    <#
+    .SYNOPSIS
+        Raw Copy 文件（绕过文件锁）
+    .DESCRIPTION
+        优先使用 robocopy /b（需要 SeBackupPrivilege），降级到直接复制
+    #>
+    param(
+        [string]$SourcePath,
+        [string]$DestPath,
+        [string]$Description = ""
+    )
+
+    __SafeExec -Label "RawCopy: $Description" -Action {
+        # 方法1: 使用 VSS 路径复制
+        if ($script:__VssShadowPath) {
+            $vssPath = $SourcePath -replace "^([A-Za-z]):", "$($script:__VssShadowPath)\`$1"
+            if (Test-Path $vssPath) {
+                try {
+                    Copy-Item -Path $vssPath -Destination $DestPath -Force -ErrorAction Stop
+                    __WriteProgress "VSS Raw Copy 成功: $Description"
+                    return
+                } catch {}
+            }
+        }
+
+        # 方法2: 使用 robocopy /b
+        $sourceDir = Split-Path $SourcePath -Parent
+        $sourceFile = Split-Path $SourcePath -Leaf
+        $destDir = Split-Path $DestPath -Parent
+        $robocopyResult = __RunCmd "robocopy.exe" "`"$sourceDir`" `"$destDir`" `"$sourceFile`" /b /r:1 /w:1" 60000
+        if (Test-Path $DestPath) {
+            __WriteProgress "robocopy /b 成功: $Description"
+            return
+        }
+
+        # 方法3: 直接复制
+        try {
+            Copy-Item -Path $SourcePath -Destination $DestPath -Force -ErrorAction Stop
+            __WriteProgress "直接复制成功: $Description"
+        } catch {
+            __WriteProgress "[WARN] 所有复制方式失败: $Description - $($_.Exception.Message)"
+        }
+    }
+}
+
+# ============================================================
+# 内存取证接口
+# ============================================================
+
+$script:__MemoryTools = @{}
+
+function __DetectMemoryTools {
+    <#
+    .SYNOPSIS
+        自动检测内存转储工具是否存在
+    .DESCRIPTION
+        检测 winpmem/DumpIt/Magnet RAM Capture
+        结果存储在 $script:__MemoryTools 中
+    #>
+
+    __WriteProgress "=== 内存取证工具检测 ==="
+
+    $tools = @(
+        @{Name="winpmem"; Paths=@("winpmem.exe", "$env:SystemRoot\winpmem.exe", "$env:TEMP\winpmem.exe", "$env:SystemRoot\System32\winpmem.exe")},
+        @{Name="DumpIt"; Paths=@("DumpIt.exe", "$env:SystemRoot\DumpIt.exe", "$env:TEMP\DumpIt.exe", "$env:USERPROFILE\Desktop\DumpIt.exe")},
+        @{Name="MagnetRAMCapture"; Paths=@("MagnetRAMCapture.exe", "$env:SystemRoot\MagnetRAMCapture.exe", "$env:TEMP\MagnetRAMCapture.exe", "$env:USERPROFILE\Desktop\MagnetRAMCapture.exe")}
+    )
+
+    # 也搜索 PATH 环境变量
+    $envPaths = ($env:PATH -split ";" | Where-Object { $_.Length -gt 0 })
+
+    foreach ($tool in $tools) {
+        $found = $false
+        $foundPath = ""
+
+        foreach ($tp in $tool.Paths) {
+            if (Test-Path $tp) {
+                $found = $true
+                $foundPath = $tp
+                break
+            }
+        }
+
+        # 搜索 PATH
+        if (-not $found) {
+            foreach ($ep in $envPaths) {
+                $candidate = Join-Path $ep $tool.Paths[0]
+                if (Test-Path $candidate) {
+                    $found = $true
+                    $foundPath = $candidate
+                    break
+                }
+            }
+        }
+
+        $script:__MemoryTools[$tool.Name] = @{
+            Found = $found
+            Path = $foundPath
+        }
+
+        if ($found) {
+            __WriteProgress "检测到内存工具: $($tool.Name) -> $foundPath"
+        }
+    }
+
+    # 输出检测结果到诊断文件
+    $diagFile = "Diagnostics\MemoryToolsDetection.txt"
+    $sb = New-Object System.Text.StringBuilder
+    $null = $sb.AppendLine("=== 内存取证工具检测 ===")
+    $null = $sb.AppendLine("采集时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+    $null = $sb.AppendLine("")
+
+    $foundCount = 0
+    foreach ($toolName in $script:__MemoryTools.Keys) {
+        $toolInfo = $script:__MemoryTools[$toolName]
+        if ($toolInfo.Found) {
+            $null = $sb.AppendLine("[+] $toolName : $($toolInfo.Path)")
+            $foundCount++
+        } else {
+            $null = $sb.AppendLine("[-] $toolName : 未检测到")
+        }
+    }
+
+    $null = $sb.AppendLine("")
+    $null = $sb.AppendLine("检测到 $foundCount 个内存转储工具")
+    if ($foundCount -eq 0) {
+        $null = $sb.AppendLine("")
+        $null = $sb.AppendLine("[建议] 放置以下工具之一到系统路径以启用内存转储:")
+        $null = $sb.AppendLine("  - winpmem: https://github.com/Velocidex/WinPmem")
+        $null = $sb.AppendLine("  - DumpIt: https://www.comae.com/")
+        $null = $sb.AppendLine("  - Magnet RAM Capture: https://www.magnetforensics.com/")
+    }
+
+    __OutFile -Content $sb.ToString() -RelativePath $diagFile
+    __AppendSummary -Name "内存工具检测" -FilePath $diagFile -RecordCount "$foundCount 个工具"
+
+    return $foundCount
+}
+
+function __InvokeMemoryCapture {
+    <#
+    .SYNOPSIS
+        执行内存转储
+    .DESCRIPTION
+        使用检测到的内存转储工具执行内存转储
+        默认需用户确认，-AutoMemoryDump 参数可自动执行
+    #>
+
+    # 检查是否有可用工具
+    $availableTool = $null
+    $availablePath = ""
+    foreach ($toolName in @("winpmem", "MagnetRAMCapture", "DumpIt")) {
+        if ($script:__MemoryTools.ContainsKey($toolName) -and $script:__MemoryTools[$toolName].Found) {
+            $availableTool = $toolName
+            $availablePath = $script:__MemoryTools[$toolName].Path
+            break
+        }
+    }
+
+    if (-not $availableTool) {
+        __WriteProgress "未检测到内存转储工具，跳过内存取证"
+        return
+    }
+
+    __WriteHost "检测到内存转储工具: $availableTool ($availablePath)" -Color "Cyan" -Level 2
+
+    # 检查是否自动执行
+    if (-not $script:__AutoMemoryDump) {
+        __WriteHost "  使用 -AutoMemoryDump 参数可自动执行内存转储" -Color "DarkGray" -Level 2
+        __WriteProgress "内存转储需要 -AutoMemoryDump 参数，跳过"
+        return
+    }
+
+    # 确认执行
+    __WriteHost "  正在执行内存转储（可能需要几分钟，文件较大）..." -Color "Yellow" -Level 2
+    __WriteProgress "开始内存转储: $availableTool"
+
+    # 创建内存转储目录
+    $memDumpDir = Join-Path $script:__WorkRoot "MemoryDump"
+    if (-not (Test-Path $memDumpDir)) {
+        New-Item -ItemType Directory -Path $memDumpDir -Force -ErrorAction SilentlyContinue | Out-Null
+    }
+
+    $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+    $dumpFile = ""
+
+    __SafeExec -Label "内存转储: $availableTool" -Action {
+        switch ($availableTool) {
+            "winpmem" {
+                $dumpFile = Join-Path $memDumpDir "memory_$timestamp.raw"
+                $result = __RunCmd $availablePath $dumpFile 600000  # 10分钟超时
+                __WriteProgress "winpmem 结果: $result"
+            }
+            "MagnetRAMCapture" {
+                $dumpFile = Join-Path $memDumpDir "memory_$timestamp.raw"
+                $result = __RunCmd $availablePath "/accepteula /go /silent /output `"$dumpFile`"" 600000
+                __WriteProgress "MagnetRAMCapture 结果: $result"
+            }
+            "DumpIt" {
+                $dumpFile = Join-Path $memDumpDir "memory_$timestamp.dmp"
+                # DumpIt 默认输出到当前目录，需要切换
+                $origDir = Get-Location
+                Set-Location $memDumpDir
+                $result = __RunCmd $availablePath "/accepteula /q" 600000
+                Set-Location $origDir
+                __WriteProgress "DumpIt 结果: $result"
+            }
+        }
+    }
+
+    # 验证转储文件
+    if ($dumpFile -and (Test-Path $dumpFile)) {
+        $dumpItem = Get-Item $dumpFile -Force -ErrorAction SilentlyContinue
+        if ($dumpItem -and $dumpItem.Length -gt 1MB) {
+            $sizeMB = [math]::Round($dumpItem.Length / 1MB, 2)
+            $hash = __ComputeSHA256 $dumpFile
+            __WriteHost "  内存转储完成: $dumpFile ($sizeMB MB)" -Color "Green" -Level 2
+            __WriteHost "  SHA256: $hash" -Color "Green" -Level 2
+            __WriteProgress "内存转储成功: $dumpFile ($sizeMB MB, SHA256: $hash)"
+        } else {
+            __WriteHost "  内存转储文件异常（可能权限不足）" -Color "Yellow" -Level 2
+            __WriteProgress "[WARN] 内存转储文件异常: $dumpFile"
+        }
+    } else {
+        __WriteHost "  内存转储失败（文件未生成）" -Color "Red" -Level 2
+        __WriteProgress "[WARN] 内存转储失败: 文件未生成"
+    }
+}
+
+# ============================================================
 # 模块九：取证增强采集
 # ============================================================
 
 function Invoke-ForensicEnhancementCollection {
     <#
     .SYNOPSIS
-        取证增强采集：$MFT、Prefetch、Amcache/Shimcache、注册表Hive
+        取证增强采集：$MFT、Prefetch、Amcache/Shimcache、注册表Hive、JumpList、LNK、SRUM、USN Journal、内存转储
     #>
 
     __WriteProgress "=== 模块九：取证增强采集开始 ==="
     __RandomSleep
+
+    # 0) 创建 VSS 快照（管理员权限下）
+    if (__IsAdmin -or __IsSystem) {
+        __CreateVssSnapshot -DriveLetter "C:"
+    } else {
+        __WriteProgress "非管理员权限，跳过 VSS 快照创建"
+    }
 
     # 1) 采集 $MFT 信息（E2）
     $mftFile = "SystemInfo\MFTInfo.txt"
@@ -3837,21 +4312,133 @@ function Invoke-ForensicEnhancementCollection {
     __AppendSummary -Name "NTFS/MFT信息" -FilePath $mftFile -RecordCount "N/A"
     __RandomSleep
 
-    # 2) 采集 Prefetch 文件列表（E5）
-    $prefetchFile = "SystemInfo\PrefetchList.txt"
+    # 2) Prefetch 深度解析（E5）— 解析 .pf 二进制结构
+    $prefetchFile = "SystemInfo\PrefetchAnalysis.txt"
     $pfSb = New-Object System.Text.StringBuilder
-    $null = $pfSb.AppendLine("=== Prefetch 文件列表 ===")
+    $null = $pfSb.AppendLine("=== Prefetch 深度解析 ===")
     $null = $pfSb.AppendLine("采集时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
     $script:__PfCount = 0
 
     $prefetchDir = "$env:SystemRoot\Prefetch"
     if (Test-Path $prefetchDir) {
-        __SafeExec -Label "枚举Prefetch文件" -Action {
+        __SafeExec -Label "Prefetch深度解析" -Action {
             $pfItems = Get-ChildItem -Path $prefetchDir -Filter "*.pf" -Force -ErrorAction SilentlyContinue
+            $null = $pfSb.AppendLine("")
+            $null = $pfSb.AppendLine("--- 文件列表 ---")
             $null = $pfSb.AppendLine("文件名`t大小(Bytes)`t修改时间")
             foreach ($pfi in $pfItems) {
                 $null = $pfSb.AppendLine("$($pfi.Name)`t$($pfi.Length)`t$($pfi.LastWriteTime)")
                 $script:__PfCount++
+            }
+
+            # 深度解析每个 .pf 文件
+            $null = $pfSb.AppendLine("")
+            $null = $pfSb.AppendLine("--- 详细解析 ---")
+            foreach ($pfi in $pfItems) {
+                __SafeExec -Label "解析 Prefetch: $($pfi.Name)" -Action {
+                    $rawBytes = [System.IO.File]::ReadAllBytes($pfi.FullName)
+                    if ($rawBytes.Length -lt 84) { return }
+
+                    # Prefetch 文件格式解析（Windows Vista/7/8/10/11）
+                    # 偏移 0x00: 版本标识 (0x11=WinXP, 0x17=WinVista/7, 0x1A=Win8+, 0x1E=Win10+)
+                    $version = [BitConverter]::ToUInt32($rawBytes, 0)
+
+                    # 偏移 0x04: 文件大小
+                    $fileSize = [BitConverter]::ToUInt32($rawBytes, 4)
+
+                    # 偏移 0x0C-0x3F: 预取文件名（UTF-16LE，60字节）
+                    $fileNameRaw = [System.Text.Encoding]::Unicode.GetString($rawBytes, 0x0C, 60)
+                    $pfFileName = $fileNameRaw.TrimEnd("`0")
+
+                    # 执行次数（不同版本偏移不同）
+                    $runCount = 0
+                    $lastRunTime = ""
+                    if ($version -eq 0x17) {
+                        # Vista/7: 执行次数在 0x90，最后运行时间在 0x78（FILETIME）
+                        if ($rawBytes.Length -ge 0x94) {
+                            $runCount = [BitConverter]::ToUInt32($rawBytes, 0x90)
+                            $ft = [BitConverter]::ToInt64($rawBytes, 0x78)
+                            if ($ft -gt 0) {
+                                try {
+                                    $dt = [DateTime]::FromFileTimeUtc($ft)
+                                    $lastRunTime = $dt.ToString("yyyy-MM-dd HH:mm:ss")
+                                } catch {}
+                            }
+                        }
+                    } elseif ($version -ge 0x1A) {
+                        # Win8+: 执行次数在 0xD0（多个运行时间，取第一个）
+                        if ($rawBytes.Length -ge 0xD4) {
+                            $runCount = [BitConverter]::ToUInt32($rawBytes, 0xD0)
+                            # 最后运行时间在 0x80（8个FILETIME，取第一个非零的）
+                            for ($rt = 0; $rt -lt 8; $rt++) {
+                                $ftOffset = 0x80 + ($rt * 8)
+                                if ($ftOffset + 8 -le $rawBytes.Length) {
+                                    $ft = [BitConverter]::ToInt64($rawBytes, $ftOffset)
+                                    if ($ft -gt 0) {
+                                        try {
+                                            $dt = [DateTime]::FromFileTimeUtc($ft)
+                                            $lastRunTime = $dt.ToString("yyyy-MM-dd HH:mm:ss")
+                                        } catch {}
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        # XP: 执行次数在 0x90
+                        if ($rawBytes.Length -ge 0x94) {
+                            $runCount = [BitConverter]::ToUInt32($rawBytes, 0x90)
+                        }
+                    }
+
+                    # 提取依赖文件列表（DLL/驱动）
+                    $depFiles = @()
+                    if ($version -eq 0x17 -and $rawBytes.Length -ge 0x110) {
+                        # Vista/7: 文件名数组偏移在 0x10C，数量在 0x108
+                        $fileNameSectionSize = [BitConverter]::ToUInt32($rawBytes, 0x64)
+                        $fileNameSectionOffset = [BitConverter]::ToUInt32($rawBytes, 0x68)
+                        $fileNameCount = [BitConverter]::ToUInt32($rawBytes, 0x6C)
+                        if ($fileNameSectionOffset -gt 0 -and $fileNameSectionSize -gt 0 -and $fileNameCount -gt 0 -and $fileNameCount -lt 500) {
+                            $sectionEnd = [Math]::Min($fileNameSectionOffset + $fileNameSectionSize, $rawBytes.Length)
+                            $nameBytes = New-Object byte[] ($sectionEnd - $fileNameSectionOffset)
+                            [Array]::Copy($rawBytes, $fileNameSectionOffset, $nameBytes, 0, $nameBytes.Length)
+                            $nameStr = [System.Text.Encoding]::Unicode.GetString($nameBytes)
+                            $depFiles = ($nameStr -split "`0" | Where-Object { $_.Length -gt 2 -and $_ -match "\\." })
+                        }
+                    } elseif ($version -ge 0x1A -and $rawBytes.Length -ge 0x110) {
+                        # Win8+: 文件名数组偏移在 0x10C，数量在 0x108
+                        $fileNameSectionSize = [BitConverter]::ToUInt32($rawBytes, 0x64)
+                        $fileNameSectionOffset = [BitConverter]::ToUInt32($rawBytes, 0x68)
+                        $fileNameCount = [BitConverter]::ToUInt32($rawBytes, 0x6C)
+                        if ($fileNameSectionOffset -gt 0 -and $fileNameSectionSize -gt 0 -and $fileNameCount -gt 0 -and $fileNameCount -lt 500) {
+                            $sectionEnd = [Math]::Min($fileNameSectionOffset + $fileNameSectionSize, $rawBytes.Length)
+                            $nameBytes = New-Object byte[] ($sectionEnd - $fileNameSectionOffset)
+                            [Array]::Copy($rawBytes, $fileNameSectionOffset, $nameBytes, 0, $nameBytes.Length)
+                            $nameStr = [System.Text.Encoding]::Unicode.GetString($nameBytes)
+                            $depFiles = ($nameStr -split "`0" | Where-Object { $_.Length -gt 2 -and $_ -match "\\." })
+                        }
+                    }
+
+                    $null = $pfSb.AppendLine("")
+                    $null = $pfSb.AppendLine("文件: $($pfi.Name)")
+                    $null = $pfSb.AppendLine("  版本: 0x$($version.ToString('X2'))")
+                    $null = $pfSb.AppendLine("  预取程序: $pfFileName")
+                    $null = $pfSb.AppendLine("  执行次数: $runCount")
+                    $null = $pfSb.AppendLine("  最后运行: $lastRunTime")
+                    $null = $pfSb.AppendLine("  文件大小: $($pfi.Length) Bytes")
+                    if ($depFiles.Count -gt 0) {
+                        $null = $pfSb.AppendLine("  依赖文件数: $($depFiles.Count)")
+                        # 只输出前 20 个依赖文件
+                        $showDeps = $depFiles | Select-Object -First 20
+                        foreach ($dep in $showDeps) {
+                            $null = $pfSb.AppendLine("    - $dep")
+                        }
+                        if ($depFiles.Count -gt 20) {
+                            $null = $pfSb.AppendLine("    ... (共 $($depFiles.Count) 个，仅展示前 20 个)")
+                        }
+                    }
+                    $null = $pfSb.AppendLine("  SHA256: $(__ComputeSHA256 $pfi.FullName)")
+                }
                 __RandomSleep 50 100
             }
         }
@@ -3860,7 +4447,7 @@ function Invoke-ForensicEnhancementCollection {
     }
 
     __OutFile -Content $pfSb.ToString() -RelativePath $prefetchFile
-    __AppendSummary -Name "Prefetch列表" -FilePath $prefetchFile -RecordCount $script:__PfCount
+    __AppendSummary -Name "Prefetch深度解析" -FilePath $prefetchFile -RecordCount $script:__PfCount
     __RandomSleep
 
     # 3) 采集 Amcache / Shimcache（E6）
@@ -3885,26 +4472,13 @@ function Invoke-ForensicEnhancementCollection {
                 $sha256Hash = __ComputeSHA256 $amcachePath
                 $null = $acSb.AppendLine("SHA256: $sha256Hash")
 
-                # 复制 Amcache.hve 到工作目录（使用卷影复制或直接复制）
+                # 复制 Amcache.hve 到工作目录（优先使用 VSS + Raw Copy）
                 $amcacheDest = Join-Path $script:__WorkRoot "SystemInfo\Amcache.hve"
-                __SafeExec -Label "复制Amcache.hve" -Action {
-                    # 尝试直接复制（可能被锁定）
-                    try {
-                        Copy-Item -Path $amcachePath -Destination $amcacheDest -Force -ErrorAction Stop
-                        $null = $acSb.AppendLine("Amcache.hve 已复制到工作目录")
-                    } catch {
-                        # 使用卷影复制方式
-                        try {
-                            $null = __RunCmd "cmd.exe" "/c copy /y `"$amcachePath`" `"$amcacheDest`"" 15000
-                            if (Test-Path $amcacheDest) {
-                                $null = $acSb.AppendLine("Amcache.hve 已复制到工作目录(cmd)")
-                            } else {
-                                $null = $acSb.AppendLine("Amcache.hve 复制失败(文件可能被锁定)")
-                            }
-                        } catch {
-                            $null = $acSb.AppendLine("Amcache.hve 复制失败: $($_.Exception.Message)")
-                        }
-                    }
+                __RawCopyFile -SourcePath $amcachePath -DestPath $amcacheDest -Description "Amcache.hve"
+                if (Test-Path $amcacheDest) {
+                    $null = $acSb.AppendLine("Amcache.hve 已复制到工作目录")
+                } else {
+                    $null = $acSb.AppendLine("Amcache.hve 复制失败(文件可能被锁定)")
                 }
             }
         }
@@ -3975,25 +4549,263 @@ function Invoke-ForensicEnhancementCollection {
         }
 
         __SafeExec -Label "导出注册表 $($rh.Name)" -Action {
-            $regResult = __RunCmd "reg.exe" "save `"$($rh.Key)`" `"$hiveDestPath`" /y" 30000
-            if ($regResult -match "操作成功完成" -or $regResult -match "The operation completed successfully") {
+            # 优先从 VSS 快照读取（绕过可能的 Hook）
+            $vssSource = __ReadFromVss -OriginalPath "$env:SystemRoot\System32\config\$($rh.Name)" -Description "$($rh.Name) hive"
+            if ($vssSource) {
+                __RawCopyFile -SourcePath $vssSource -DestPath $hiveDestPath -Description "$($rh.Name) hive"
+            } else {
+                # 降级：使用 reg save
+                $regResult = __RunCmd "reg.exe" "save `"$($rh.Key)`" `"$hiveDestPath`" /y" 30000
+            }
+            if (Test-Path $hiveDestPath) {
                 $null = $rhSb.AppendLine("$($rh.Name) 导出成功: $hiveDestPath")
-                if (Test-Path $hiveDestPath) {
-                    $hiveItem = Get-Item $hiveDestPath -Force -ErrorAction SilentlyContinue
-                    if ($hiveItem) {
-                        $sizeKB = [math]::Round($hiveItem.Length / 1KB, 2)
-                        $sha256Hash = __ComputeSHA256 $hiveDestPath
-                        $null = $rhSb.AppendLine("大小(KB): $sizeKB | SHA256: $sha256Hash")
-                    }
+                $hiveItem = Get-Item $hiveDestPath -Force -ErrorAction SilentlyContinue
+                if ($hiveItem) {
+                    $sizeKB = [math]::Round($hiveItem.Length / 1KB, 2)
+                    $sha256Hash = __ComputeSHA256 $hiveDestPath
+                    $null = $rhSb.AppendLine("大小(KB): $sizeKB | SHA256: $sha256Hash")
                 }
             } else {
-                $null = $rhSb.AppendLine("$($rh.Name) 导出失败: $regResult")
+                $null = $rhSb.AppendLine("$($rh.Name) 导出失败")
             }
         }
     }
 
     __OutFile -Content $rhSb.ToString() -RelativePath $regHiveFile
     __AppendSummary -Name "注册表Hive导出" -FilePath $regHiveFile -RecordCount "N/A"
+
+    __RandomSleep
+
+    # 5) JumpList 采集（E8）— 用户最近打开的文件轨迹
+    $jumpFile = "History\JumpListAnalysis.txt"
+    $jlSb = New-Object System.Text.StringBuilder
+    $null = $jlSb.AppendLine("=== JumpList 分析 ===")
+    $null = $jlSb.AppendLine("采集时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+    $script:__JumpCount = 0
+
+    __SafeExec -Label "JumpList采集" -Action {
+        # AutomaticDestinations
+        $autoDestPath = "$env:APPDATA\Microsoft\Windows\Recent\AutomaticDestinations"
+        $customDestPath = "$env:APPDATA\Microsoft\Windows\Recent\CustomDestinations"
+        $recentPath = "$env:APPDATA\Microsoft\Windows\Recent"
+
+        $null = $jlSb.AppendLine("")
+        $null = $jlSb.AppendLine("--- AutomaticDestinations ---")
+        if (Test-Path $autoDestPath) {
+            $autoItems = Get-ChildItem -Path $autoDestPath -Filter "*.automaticDestinations-ms" -Force -ErrorAction SilentlyContinue
+            foreach ($ai in $autoItems) {
+                $null = $jlSb.AppendLine("$($ai.Name) | 大小: $($ai.Length) | 修改: $($ai.LastWriteTime) | SHA256: $(__ComputeSHA256 $ai.FullName)")
+                $script:__JumpCount++
+            }
+        } else {
+            $null = $jlSb.AppendLine("目录不存在: $autoDestPath")
+        }
+
+        $null = $jlSb.AppendLine("")
+        $null = $jlSb.AppendLine("--- CustomDestinations ---")
+        if (Test-Path $customDestPath) {
+            $customItems = Get-ChildItem -Path $customDestPath -Filter "*.customDestinations-ms" -Force -ErrorAction SilentlyContinue
+            foreach ($ci in $customItems) {
+                $null = $jlSb.AppendLine("$($ci.Name) | 大小: $($ci.Length) | 修改: $($ci.LastWriteTime) | SHA256: $(__ComputeSHA256 $ci.FullName)")
+                $script:__JumpCount++
+            }
+        } else {
+            $null = $jlSb.AppendLine("目录不存在: $customDestPath")
+        }
+
+        # Recent LNK 文件
+        $null = $jlSb.AppendLine("")
+        $null = $jlSb.AppendLine("--- Recent LNK 文件 ---")
+        if (Test-Path $recentPath) {
+            $lnkItems = Get-ChildItem -Path $recentPath -Filter "*.lnk" -Force -ErrorAction SilentlyContinue
+            $null = $jlSb.AppendLine("LNK 文件数: $($lnkItems.Count)")
+            foreach ($li in $lnkItems) {
+                $null = $jlSb.AppendLine("$($li.Name) | 大小: $($li.Length) | 修改: $($li.LastWriteTime)")
+                $script:__JumpCount++
+            }
+
+            # 解析 LNK 文件结构（Shell Link Binary File Format）
+            $null = $jlSb.AppendLine("")
+            $null = $jlSb.AppendLine("--- LNK 文件详细解析 ---")
+            $lnkParsed = 0
+            foreach ($li in $lnkItems) {
+                if ($lnkParsed -ge 100) { break }  # 限制解析数量
+                __SafeExec -Label "解析LNK: $($li.Name)" -Action {
+                    $lnkBytes = [System.IO.File]::ReadAllBytes($li.FullName)
+                    if ($lnkBytes.Length -lt 76) { return }
+
+                    # LNK 文件头：偏移 0x00 = 4C 00 00 00
+                    $headerCheck = [BitConverter]::ToUInt32($lnkBytes, 0)
+                    if ($headerCheck -ne 0x0000004C) { return }
+
+                    # 偏移 0x14: 文件属性标志
+                    $fileAttrs = [BitConverter]::ToUInt32($lnkBytes, 0x18)
+
+                    # 偏移 0x1C-0x2B: 创建时间、修改时间、访问时间（FILETIME）
+                    $createTime = ""
+                    $modifyTime = ""
+                    $accessTime = ""
+                    try {
+                        $ct = [BitConverter]::ToInt64($lnkBytes, 0x1C)
+                        if ($ct -gt 0) { $createTime = [DateTime]::FromFileTimeUtc($ct).ToString("yyyy-MM-dd HH:mm:ss") }
+                        $mt = [BitConverter]::ToInt64($lnkBytes, 0x24)
+                        if ($mt -gt 0) { $modifyTime = [DateTime]::FromFileTimeUtc($mt).ToString("yyyy-MM-dd HH:mm:ss") }
+                        $at = [BitConverter]::ToInt64($lnkBytes, 0x2C)
+                        if ($at -gt 0) { $accessTime = [DateTime]::FromFileTimeUtc($at).ToString("yyyy-MM-dd HH:mm:ss") }
+                    } catch {}
+
+                    # 偏移 0x30: 文件大小
+                    $targetSize = [BitConverter]::ToUInt32($lnkBytes, 0x30)
+
+                    # 偏移 0x3C: 热键
+                    $hotkey = [BitConverter]::ToUInt16($lnkBytes, 0x3C)
+
+                    # 解析 LinkInfo 结构获取目标路径
+                    $targetPath = ""
+                    $linkInfoSize = [BitConverter]::ToUInt32($lnkBytes, 0x34)
+                    if ($linkInfoSize -gt 0 -and $lnkBytes.Length -gt 0x38 + $linkInfoSize) {
+                        $linkInfoOffset = 0x38
+                        # LocalBasePath 偏移在 LinkInfo+0x10
+                        if ($linkInfoSize -ge 0x18) {
+                            $localBasePathOffset = [BitConverter]::ToUInt32($lnkBytes, $linkInfoOffset + 0x10)
+                            if ($localBasePathOffset -gt 0 -and $localBasePathOffset -lt $lnkBytes.Length) {
+                                # 提取 NULL 结尾的 ASCII 路径
+                                $pathStart = $linkInfoOffset + $localBasePathOffset
+                                $pathEnd = $pathStart
+                                while ($pathEnd -lt $lnkBytes.Length -and $lnkBytes[$pathEnd] -ne 0) { $pathEnd++ }
+                                if ($pathEnd -gt $pathStart) {
+                                    $targetPath = [System.Text.Encoding]::ASCII.GetString($lnkBytes, $pathStart, $pathEnd - $pathStart)
+                                }
+                            }
+                        }
+                    }
+
+                    $null = $jlSb.AppendLine("")
+                    $null = $jlSb.AppendLine("LNK: $($li.Name)")
+                    $null = $jlSb.AppendLine("  目标路径: $targetPath")
+                    $null = $jlSb.AppendLine("  创建时间: $createTime")
+                    $null = $jlSb.AppendLine("  修改时间: $modifyTime")
+                    $null = $jlSb.AppendLine("  访问时间: $accessTime")
+                    $null = $jlSb.AppendLine("  目标大小: $targetSize Bytes")
+                    $null = $jlSb.AppendLine("  文件属性: 0x$($fileAttrs.ToString('X8'))")
+                    $null = $jlSb.AppendLine("  SHA256: $(__ComputeSHA256 $li.FullName)")
+                    $lnkParsed++
+                }
+                __RandomSleep 50 100
+            }
+        } else {
+            $null = $jlSb.AppendLine("Recent 目录不存在: $recentPath")
+        }
+    }
+
+    __OutFile -Content $jlSb.ToString() -RelativePath $jumpFile
+    __AppendSummary -Name "JumpList/LNK分析" -FilePath $jumpFile -RecordCount $script:__JumpCount
+    __RandomSleep
+
+    # 6) SRUM 采集（E9）— 系统资源使用监控
+    $srumFile = "SystemInfo\SRUMInfo.txt"
+    $srumSb = New-Object System.Text.StringBuilder
+    $null = $srumSb.AppendLine("=== SRUM (System Resource Usage Monitor) ===")
+    $null = $srumSb.AppendLine("采集时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+
+    __SafeExec -Label "SRUM采集" -Action {
+        $srumPath = "$env:SystemRoot\System32\sru\SRUDB.dat"
+        if (Test-Path $srumPath) {
+            $srumItem = Get-Item $srumPath -Force -ErrorAction SilentlyContinue
+            if ($srumItem) {
+                $sizeKB = [math]::Round($srumItem.Length / 1KB, 2)
+                $null = $srumSb.AppendLine("路径: $srumPath")
+                $null = $srumSb.AppendLine("大小(KB): $sizeKB")
+                $null = $srumSb.AppendLine("修改时间: $($srumItem.LastWriteTime)")
+                $null = $srumSb.AppendLine("SHA256: $(__ComputeSHA256 $srumPath)")
+
+                # 复制 SRUDB.dat 到工作目录
+                $srumDest = Join-Path $script:__WorkRoot "SystemInfo\SRUDB.dat"
+                __SafeExec -Label "复制SRUDB.dat" -Action {
+                    try {
+                        # 使用 esentutl 进行 Raw Copy（绕过文件锁）
+                        $esentResult = __RunCmd "esentutl.exe" "/y `"$srumPath`" /d `"$srumDest`" /o" 60000
+                        if (Test-Path $srumDest) {
+                            $null = $srumSb.AppendLine("SRUDB.dat 已复制到工作目录（esentutl）")
+                        } else {
+                            # 降级：直接复制
+                            Copy-Item -Path $srumPath -Destination $srumDest -Force -ErrorAction Stop
+                            $null = $srumSb.AppendLine("SRUDB.dat 已复制到工作目录（直接复制）")
+                        }
+                    } catch {
+                        $null = $srumSb.AppendLine("SRUDB.dat 复制失败: $($_.Exception.Message)")
+                    }
+                }
+            }
+        } else {
+            $null = $srumSb.AppendLine("SRUDB.dat 不存在: $srumPath")
+            $null = $srumSb.AppendLine("（SRUM 需要 Windows 7+ / Server 2008 R2+）")
+        }
+    }
+
+    __OutFile -Content $srumSb.ToString() -RelativePath $srumFile
+    __AppendSummary -Name "SRUM采集" -FilePath $srumFile -RecordCount "N/A"
+    __RandomSleep
+
+    # 7) USN Journal 采集（E10）— 文件变更日志
+    $usnFile = "SystemInfo\USNJournal.txt"
+    $usnSb = New-Object System.Text.StringBuilder
+    $null = $usnSb.AppendLine("=== USN Journal (文件变更日志) ===")
+    $null = $usnSb.AppendLine("采集时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+    $script:__UsnCount = 0
+
+    __SafeExec -Label "USN Journal采集" -Action {
+        # 枚举所有 NTFS 卷
+        $volumes = Get-WmiObject Win32_LogicalDisk -Filter "DriveType=3" -ErrorAction SilentlyContinue
+        foreach ($vol in $volumes) {
+            $driveLetter = $vol.DeviceID.TrimEnd("\")
+            $null = $usnSb.AppendLine("")
+            $null = $usnSb.AppendLine("--- 卷: $driveLetter ---")
+
+            # 读取 USN Journal（限制输出行数避免超大输出）
+            $usnOut = __RunCmd "fsutil.exe" "usn readjournal $driveLetter" 60000
+            if ($usnOut -and $usnOut -notmatch "^\[ERROR\]" -and $usnOut -notmatch "^\[TIMEOUT\]") {
+                $usnLines = $usnOut -split "`n"
+                # 过滤关键事件类型
+                $criticalReasons = @("FILE_CREATE", "FILE_DELETE", "DATA_EXTEND", "DATA_OVERWRITE", "RENAME_NEW_NAME", "CLOSE")
+                $filteredLines = @()
+                foreach ($ul in $usnLines) {
+                    foreach ($cr in $criticalReasons) {
+                        if ($ul -match $cr) {
+                            $filteredLines += $ul
+                            $script:__UsnCount++
+                            break
+                        }
+                    }
+                    # 限制最大行数
+                    if ($filteredLines.Count -ge 5000) { break }
+                }
+
+                $null = $usnSb.AppendLine("总记录数: $($usnLines.Count)")
+                $null = $usnSb.AppendLine("关键事件数: $($filteredLines.Count)")
+                $null = $usnSb.AppendLine("")
+                $null = $usnSb.AppendLine("--- 关键事件（FILE_CREATE/DELETE/RENAME/DATA_EXTEND/OVERWRITE） ---")
+                foreach ($fl in $filteredLines) {
+                    $null = $usnSb.AppendLine($fl)
+                }
+                if ($script:__UsnCount -ge 5000) {
+                    $null = $usnSb.AppendLine("... (已达到 5000 条上限，建议手动使用 fsutil usn readjournal $driveLetter 获取完整数据)")
+                }
+            } else {
+                $null = $usnSb.AppendLine("USN Journal 读取失败: $usnOut")
+            }
+            __RandomSleep
+        }
+    }
+
+    __OutFile -Content $usnSb.ToString() -RelativePath $usnFile
+    __AppendSummary -Name "USN Journal" -FilePath $usnFile -RecordCount $script:__UsnCount
+
+    __RandomSleep
+
+    # 8) 内存转储（可选，需 -AutoMemoryDump 参数）
+    __WriteHost "内存取证检查..." -Color "DarkCyan" -Level 2
+    __InvokeMemoryCapture
 
     __WriteProgress "=== 模块九：取证增强采集完成 ==="
     __RandomSleep
@@ -5646,6 +6458,88 @@ function __AnalyzeAttackChain {
 }
 
 # ============================================================
+# 完整性校验链
+# ============================================================
+
+function __BuildIntegrityChain {
+    <#
+    .SYNOPSIS
+        对所有证据文件生成 SHA256 哈希，建立证据完整性链
+    .DESCRIPTION
+        枚举工作目录下所有输出文件，计算 SHA256，生成 SHA256SUM.txt
+        格式：hash  文件路径（兼容 sha256sum 工具验证）
+    #>
+
+    __WriteProgress "=== 完整性校验链构建开始 ==="
+    __WriteHost "构建 SHA256 完整性校验链..." -Color "DarkCyan" -Level 2
+
+    $sha256File = "SHA256SUM.txt"
+    $sb = New-Object System.Text.StringBuilder
+
+    # 头部元信息
+    $null = $sb.AppendLine("# ============================================================")
+    $null = $sb.AppendLine("# SHA256 完整性校验链")
+    $null = $sb.AppendLine("# 主机名: $env:COMPUTERNAME")
+    $null = $sb.AppendLine("# 采集时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+    $null = $sb.AppendLine("# 操作员: $env:USERNAME")
+    $null = $sb.AppendLine("# 工具: IR-Forensics.ps1")
+    $null = $sb.AppendLine("# ============================================================")
+    $null = $sb.AppendLine("")
+
+    # 脚本自身 hash
+    __SafeExec -Label "计算脚本自身hash" -Action {
+        $scriptPath = Join-Path $script:__ScriptDir "light_zwh_IR-Forensics.ps1"
+        if (Test-Path $scriptPath) {
+            $scriptHash = __ComputeSHA256 $scriptPath
+            $null = $sb.AppendLine("# 脚本自身: $scriptPath")
+            $null = $sb.AppendLine("# 脚本SHA256: $scriptHash")
+            $null = $sb.AppendLine("")
+        }
+    }
+
+    # 枚举工作目录下所有文件（排除 SHA256SUM.txt 自身）
+    $fileCount = 0
+    __SafeExec -Label "枚举证据文件" -Action {
+        $allFiles = Get-ChildItem -Path $script:__WorkRoot -Recurse -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne "SHA256SUM.txt" } |
+            Sort-Object { $_.FullName }
+
+        foreach ($af in $allFiles) {
+            # 计算相对路径
+            $relPath = $af.FullName.Replace($script:__WorkRoot, "").TrimStart("\", "/")
+            $hash = __ComputeSHA256 $af.FullName
+
+            # 格式：hash  文件路径（兼容 sha256sum 工具）
+            $null = $sb.AppendLine("$hash  $relPath")
+            $fileCount++
+        }
+    }
+
+    # 尾部
+    $null = $sb.AppendLine("")
+    $null = $sb.AppendLine("# 文件总数: $fileCount")
+    $null = $sb.AppendLine("# 生成时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+
+    # 写入文件
+    __OutFile -Content $sb.ToString() -RelativePath $sha256File
+    __AppendSummary -Name "SHA256完整性校验链" -FilePath $sha256File -RecordCount "$fileCount 个文件"
+
+    # 对 SHA256SUM.txt 自身计算 hash 并输出到控制台
+    $sha256SumPath = Join-Path $script:__WorkRoot $sha256File
+    if (Test-Path $sha256SumPath) {
+        $selfHash = __ComputeSHA256 $sha256SumPath
+        Write-Host ""
+        Write-Host "  [完整性校验] SHA256SUM.txt 自身哈希:" -ForegroundColor Cyan
+        Write-Host "  $selfHash  SHA256SUM.txt" -ForegroundColor White
+        Write-Host "  （验证命令: certutil -hashfile SHA256SUM.txt SHA256）" -ForegroundColor DarkGray
+        Write-Host ""
+        __WriteProgress "SHA256SUM.txt 自身哈希: $selfHash"
+    }
+
+    __WriteProgress "=== 完整性校验链构建完成（$fileCount 个文件） ==="
+}
+
+# ============================================================
 # 数据打包与输出
 # ============================================================
 
@@ -5734,6 +6628,9 @@ function Invoke-DataPackaging {
     }
 
     __OutFile -Content $summarySb.ToString() -RelativePath $summaryFile
+
+    # 1.5) 构建完整性校验链（在 ZIP 打包前）
+    __BuildIntegrityChain
 
     # 2) ZIP 打包（优先7-Zip加密，否则Shell.Application COM）
     $hostname = $env:COMPUTERNAME
@@ -5908,10 +6805,15 @@ function Start-IRForensics {
     .PARAMETER ZipPassword
         ZIP归档加密密码，不指定则自动生成
     .PARAMETER Fast
-        快速模式，跳过随机延迟
+        快速模式，跳过所有延迟
+    .PARAMETER Stealth
+        隐蔽模式，添加随机延迟降低 EDR 告警（默认不延迟）
+    .PARAMETER AutoMemoryDump
+        自动执行内存转储（需检测到 winpmem/DumpIt/Magnet RAM Capture）
     .EXAMPLE
         powershell -NoProfile -ExecutionPolicy Bypass -File .\IR-Forensics.ps1
         powershell -NoProfile -ExecutionPolicy Bypass -File .\IR-Forensics.ps1 -LogDays 14 -Fast
+        powershell -NoProfile -ExecutionPolicy Bypass -File .\IR-Forensics.ps1 -Stealth
         powershell -NoProfile -ExecutionPolicy Bypass -File .\IR-Forensics.ps1 -ZipPassword "MyP@ss"
     .NOTES
         Recommended execution: powershell -NoProfile -ExecutionPolicy Bypass -File .\IR-Forensics.ps1
@@ -5919,11 +6821,15 @@ function Start-IRForensics {
     param(
         [int]$LogDays = 7,
         [string]$ZipPassword = '',
-        [switch]$Fast
+        [switch]$Fast,
+        [switch]$Stealth,
+        [switch]$AutoMemoryDump
     )
 
     $script:__LogDays = $LogDays
     $script:__FastMode = $Fast.IsPresent
+    $script:__StealthMode = $Stealth.IsPresent
+    $script:__AutoMemoryDump = $AutoMemoryDump.IsPresent
 
     # 应用 ZIP 密码（如果函数参数覆盖了脚本参数）
     if (-not [string]::IsNullOrEmpty($ZipPassword)) {
@@ -5975,7 +6881,13 @@ function Start-IRForensics {
     Write-Host "  作者: zwh_light" -ForegroundColor Cyan
     Write-Host "  主机: $env:COMPUTERNAME | 日志范围: $($script:__LogDays)天 | 步骤: 16" -ForegroundColor Cyan
     if ($script:__FastMode) {
-        Write-Host "  快速模式已启用（跳过随机延迟）" -ForegroundColor Yellow
+        Write-Host "  快速模式已启用（跳过所有延迟）" -ForegroundColor Yellow
+    }
+    if ($script:__StealthMode) {
+        Write-Host "  隐蔽模式已启用（随机延迟降低 EDR 告警）" -ForegroundColor Yellow
+    }
+    if ($script:__AutoMemoryDump) {
+        Write-Host "  自动内存转储已启用" -ForegroundColor Yellow
     }
     Write-Host "========================================" -ForegroundColor Cyan
 
